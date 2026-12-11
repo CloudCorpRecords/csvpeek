@@ -1,0 +1,12 @@
+rows: 4
+columns: 3
+header: name, city, note
+empty_cells:
+  name: 1
+  city: 2
+  note: 2
+ragged_rows: 1
+sample:
+  1: Ada | London, UK | said "hi"
+  2: Bob |  | plain
+  3: Cid | Paris

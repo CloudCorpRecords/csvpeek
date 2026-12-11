@@ -1,0 +1,128 @@
+#!/usr/bin/env bash
+# csvpeek - CSV inspector.
+# Usage:
+#   csvpeek [--sample N] [file]   inspect a file (or stdin)
+#   csvpeek mcp                   serve csv_peek over MCP stdio
+# Dialect: comma separator, double-quote quoting at field start,
+# "" is a literal quote, quoted fields may contain commas and newlines,
+# CRLF and LF line endings, blank lines skipped. First record is header.
+# Dependencies: bash, awk; jq only for mcp mode. Read-only, local.
+set -u
+export LC_ALL=C
+PROG=csvpeek
+usage() {
+  cat >&2 <<'EOF'
+csvpeek - CSV inspector
+Usage:
+  csvpeek [--sample N] [file]  Inspect a file, or stdin. N default 3.
+  csvpeek mcp                  Serve the csv_peek tool over MCP stdio.
+  csvpeek --help
+Output: rows, columns, header, empty_cells, ragged_rows, sample.
+EOF
+}
+inspect() {
+  local sample_n=$1; shift
+  cat "$@" | awk -v sample_n="$sample_n" '
+    function esc(s) { gsub(/\\/,"\\\\",s); gsub(/\n/,"\\n",s); gsub(/\t/,"\\t",s); gsub(/\r/,"\\r",s); return s }
+    function record(   i,line) {
+      if (nf == 1 && f[1] == "" && !quoted_any) return
+      if (!have_header) {
+        have_header = 1; ncols = nf
+        for (i = 1; i <= nf; i++) { header[i] = f[i]; empties[i] = 0 }
+        return
+      }
+      rows++
+      if (nf != ncols) ragged++
+      for (i = 1; i <= ncols; i++) if (i > nf || f[i] == "") empties[i]++
+      if (rows <= sample_n) {
+        line = ""
+        for (i = 1; i <= nf; i++) line = line (i > 1 ? " | " : "") esc(f[i])
+        sample[rows] = line
+      }
+    }
+    function endfield() { nf++; f[nf] = cur; cur = ""; at_start = 1 }
+    { buf = buf $0 "\n" }
+    END {
+      nf = 0; cur = ""; at_start = 1; inq = 0; quoted_any = 0; have_header = 0; rows = 0; ragged = 0; ncols = 0; dirty = 0
+      n = length(buf)
+      for (p = 1; p <= n; p++) {
+        c = substr(buf, p, 1)
+        if (inq) {
+          if (c == "\"") {
+            if (substr(buf, p + 1, 1) == "\"") { cur = cur "\""; p++ } else inq = 0
+          } else cur = cur c
+          dirty = 1; continue
+        }
+        if (c == "\"" && at_start) { inq = 1; quoted_any = 1; at_start = 0; dirty = 1 }
+        else if (c == ",") { endfield(); dirty = 1 }
+        else if (c == "\r") { }
+        else if (c == "\n") { endfield(); record(); nf = 0; quoted_any = 0; dirty = 0 }
+        else { cur = cur c; at_start = 0; dirty = 1 }
+      }
+      if (dirty || nf > 0 || cur != "") { endfield(); record() }
+      print "rows: " rows + 0
+      print "columns: " ncols + 0
+      if (!have_header) { print "header: (none)"; print "empty_cells:"; print "ragged_rows: 0"; print "sample:"; exit }
+      h = ""
+      for (i = 1; i <= ncols; i++) h = h (i > 1 ? ", " : "") esc(header[i])
+      print "header: " h
+      print "empty_cells:"
+      for (i = 1; i <= ncols; i++) printf "  %s: %d\n", esc(header[i] == "" ? "(column " i ")" : header[i]), empties[i]
+      print "ragged_rows: " ragged + 0
+      print "sample:"
+      for (i = 1; i <= rows && i <= sample_n; i++) printf "  %d: %s\n", i, sample[i]
+    }'
+}
+mcp_respond() { printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$1" "$2"; }
+serve_mcp() {
+  command -v jq >/dev/null 2>&1 || { echo "$PROG: mcp mode needs jq" >&2; return 1; }
+  local line id method
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    method=$(printf '%s' "$line" | jq -r '.method // ""' 2>/dev/null) || continue
+    id=$(printf '%s' "$line" | jq -c '.id // null' 2>/dev/null)
+    case "$method" in
+      initialize) mcp_respond "$id" '{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"csvpeek","version":"0.1.0"}}' ;;
+      notifications/*) : ;;
+      ping) mcp_respond "$id" '{}' ;;
+      tools/list) mcp_respond "$id" '{"tools":[{"name":"csv_peek","description":"Inspect CSV: header, row and column counts, per-column empty cells, ragged rows, and a sample. RFC-style quoting.","inputSchema":{"type":"object","properties":{"text":{"type":"string"},"path":{"type":"string"},"sample":{"type":"integer"}},"required":[]}}]}' ;;
+      tools/call)
+        local name text path sample_n out iserr
+        name=$(printf '%s' "$line" | jq -r '.params.name // ""')
+        if [ "$name" != "csv_peek" ]; then printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32602,"message":"unknown tool"}}\n' "$id"; continue; fi
+        text=$(printf '%s' "$line" | jq -r '.params.arguments.text // ""')
+        path=$(printf '%s' "$line" | jq -r '.params.arguments.path // ""')
+        sample_n=$(printf '%s' "$line" | jq -r '.params.arguments.sample // 3')
+        case "$sample_n" in ''|*[!0-9]*) sample_n=3 ;; esac
+        iserr=false
+        if [ -n "$text" ]; then out=$(printf '%s' "$text" | inspect "$sample_n")
+        elif [ -n "$path" ] && [ -f "$path" ]; then out=$(inspect "$sample_n" "$path")
+        elif [ -n "$path" ]; then out="no such file: $path"; iserr=true
+        else out="csv_peek needs a text or path argument"; iserr=true; fi
+        jq -cn --arg i "$id" --arg text "$out" --argjson e "$iserr" '{jsonrpc:"2.0",id:($i|fromjson),result:{content:[{type:"text",text:$text}],isError:$e}}'
+        ;;
+      *) [ "$id" != "null" ] && printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"method not found"}}\n' "$id" ;;
+    esac
+  done
+}
+main() {
+  local sample_n=3 file=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      mcp) serve_mcp; return $? ;;
+      --sample) sample_n=${2:?--sample needs a number}; shift 2 ;;
+      --sample=*) sample_n=${1#--sample=}; shift ;;
+      -h|--help) usage; return 0 ;;
+      --) shift ;;
+      -) file="/dev/stdin"; shift ;;
+      -*) echo "$PROG: unknown option: $1" >&2; return 2 ;;
+      *) [ -n "$file" ] && { echo "$PROG: one file only" >&2; return 2; }; file=$1; shift ;;
+    esac
+  done
+  case "$sample_n" in ''|*[!0-9]*) echo "$PROG: --sample must be a non-negative integer" >&2; return 2 ;; esac
+  if [ -n "$file" ]; then
+    [ -f "$file" ] || [ "$file" = "/dev/stdin" ] || { echo "$PROG: no such file: $file" >&2; return 1; }
+    inspect "$sample_n" "$file"
+  else inspect "$sample_n"; fi
+}
+main "$@"
